@@ -1,0 +1,16 @@
+{
+  "name": "XIAO WiFi Sense",
+  "version": "3673972",
+  "new_install_prompt_erase": true,
+  "builds": [
+    {
+      "chipFamily": "ESP32-S3",
+      "parts": [
+        {
+          "path": "wifisense-merged.bin",
+          "offset": 0
+        }
+      ]
+    }
+  ]
+}
