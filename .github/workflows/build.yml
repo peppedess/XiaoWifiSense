@@ -2,6 +2,8 @@ name: Build firmware
 on:
   push:
   workflow_dispatch:
+permissions:
+  contents: write
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -28,7 +30,12 @@ jobs:
           esp_idf_version: v5.3
           target: esp32s3
           command: "bash tools/build.sh"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: wifisense-firmware
-          path: build/wifisense-merged.bin
+      - name: Pubblica il firmware nella release
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete firmware-latest -y --cleanup-tag -R "$GITHUB_REPOSITORY" || true
+          gh release create firmware-latest build/wifisense-merged.bin \
+            -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            -t "Firmware più recente" -n "Build di $GITHUB_SHA. Flash di wifisense-merged.bin all'indirizzo 0x0."
