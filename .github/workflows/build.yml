@@ -4,32 +4,25 @@ on:
   workflow_dispatch:
 permissions:
   contents: write
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Genera secrets.h
-        env:
-          WIFI_SSID: ${{ secrets.WIFI_SSID }}
-          WIFI_PASS: ${{ secrets.WIFI_PASS }}
-        run: |
-          python3 - <<'PY'
-          import os, json, sys
-          ssid = os.environ.get("WIFI_SSID", "")
-          pw = os.environ.get("WIFI_PASS", "")
-          if not ssid:
-              sys.exit("Manca il secret WIFI_SSID")
-          with open("main/secrets.h", "w") as f:
-              f.write("#pragma once\n")
-              f.write("#define WIFI_SSID " + json.dumps(ssid) + "\n")
-              f.write("#define WIFI_PASS " + json.dumps(pw) + "\n")
-          PY
       - uses: espressif/esp-idf-ci-action@v1
         with:
           esp_idf_version: v5.3
           target: esp32s3
           command: "bash tools/build.sh"
+      - name: Prepara la pagina di installazione
+        run: |
+          mkdir -p site
+          cp web/index.html site/
+          cp build/wifisense-merged.bin site/
+          python3 tools/manifest.py "${GITHUB_SHA::7}" > site/manifest.json
       - name: Pubblica il firmware nella release
         if: github.ref == 'refs/heads/main'
         env:
@@ -38,4 +31,13 @@ jobs:
           gh release delete firmware-latest -y --cleanup-tag -R "$GITHUB_REPOSITORY" || true
           gh release create firmware-latest build/wifisense-merged.bin \
             -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
-            -t "Firmware più recente" -n "Build di $GITHUB_SHA. Flash di wifisense-merged.bin all'indirizzo 0x0."
+            -t "Firmware più recente" -n "Build di $GITHUB_SHA. Installazione: https://${GITHUB_REPOSITORY_OWNER}.github.io/${GITHUB_REPOSITORY#*/}/"
+      - name: Pubblica la pagina sul branch gh-pages
+        if: github.ref == 'refs/heads/main'
+        uses: peaceiris/actions-gh-pages@v4
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          publish_dir: ./site
+          force_orphan: true
+          user_name: github-actions[bot]
+          user_email: 41898282+github-actions[bot]@users.noreply.github.com

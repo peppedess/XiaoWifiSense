@@ -2,13 +2,18 @@
 
 Rilevamento di movimento e presenza tramite Wi-Fi CSI su Seeed XIAO ESP32S3, senza sensori.
 
+## Installazione
+Apri **https://peppedess.github.io/XiaoWifiSense/** in Chrome, collega lo XIAO via USB-C e premi **Installa**.
+A fine scrittura la pagina chiede la rete Wi-Fi (2,4 GHz) e la invia alla scheda tramite Improv Serial:
+il firmware non contiene password e le credenziali restano solo nella flash della scheda.
+
+Ogni push su `main` ricompila, aggiorna la pagina (branch `gh-pages`) e la release `firmware-latest`.
+
 ## Uso
-- Secrets del repo: `WIFI_SSID`, `WIFI_PASS` (rete a 2,4 GHz). Il repo deve restare privato.
-- GitHub Actions pubblica `wifisense-merged.bin` nella release `firmware-latest`: va flashato all'indirizzo `0x0`.
+- LED lento: Wi-Fi da configurare. LED veloce: calibrazione (stanza vuota per 20 s). LED acceso: movimento.
+- Per ricalibrare: tieni premuto il tasto B per 1 s, oppure usa il pulsante nella pagina della scheda.
+- Pagina della scheda: `http://wifisense.local` oppure l'IP che vedi nel router.
 - Collega l'antenna esterna alla presa U.FL.
-- Al primo avvio la calibrazione dura 20 s, a stanza vuota (il LED lampeggia).
-- Per ricalibrare: tieni premuto il tasto B per 1 s, oppure usa il pulsante nella pagina web.
-- Pagina web: `http://wifisense.local` oppure l'IP che vedi nel router.
 
 ## Home Assistant (configuration.yaml)
 ```yaml

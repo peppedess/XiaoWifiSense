@@ -3,19 +3,22 @@
 #include <math.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/event_groups.h"
 #include "esp_wifi.h"
 #include "esp_event.h"
 #include "esp_log.h"
 #include "esp_netif.h"
 #include "esp_timer.h"
+#include "esp_app_desc.h"
 #include "nvs_flash.h"
 #include "nvs.h"
 #include "esp_http_server.h"
 #include "ping/ping_sock.h"
 #include "lwip/ip_addr.h"
 #include "driver/gpio.h"
+#include "driver/usb_serial_jtag.h"
+#include "esp_vfs_usb_serial_jtag.h"
 #include "mdns.h"
-#include "secrets.h"
 
 #define TAG "wifisense"
 #define LED_GPIO   GPIO_NUM_21   /* LED utente XIAO, attivo basso */
@@ -26,11 +29,33 @@
 #define HOLD_US    (15LL * 1000000)
 #define NO_THR     1e9f
 
+#define CONNECTED_BIT BIT0
+
+/* ---------- Improv Serial (configurazione Wi-Fi dalla pagina web) ---------- */
+#define IMP_TYPE_STATE      0x01
+#define IMP_TYPE_ERROR      0x02
+#define IMP_TYPE_RPC        0x03
+#define IMP_TYPE_RESULT     0x04
+#define IMP_ST_READY        0x02
+#define IMP_ST_PROVISIONING 0x03
+#define IMP_ST_PROVISIONED  0x04
+#define IMP_ERR_NONE        0x00
+#define IMP_ERR_INVALID     0x01
+#define IMP_ERR_UNKNOWN_RPC 0x02
+#define IMP_ERR_CONNECT     0x03
+#define IMP_CMD_WIFI        0x01
+#define IMP_CMD_STATE       0x02
+#define IMP_CMD_INFO        0x03
+#define IMP_CMD_SCAN        0x04
+
 extern const char index_html_start[] asm("_binary_index_html_start");
 
 static portMUX_TYPE s_lock = portMUX_INITIALIZER_UNLOCKED;
+static EventGroupHandle_t s_wifi_ev;
 static uint8_t s_bssid[6];
 static volatile bool s_have_bssid;
+static volatile bool s_has_creds;
+static char s_ip_str[20];
 
 static float s_prev[NSUB];
 static bool s_have_prev;
@@ -46,6 +71,8 @@ static volatile float s_rate;
 static volatile int s_rssi;
 static esp_ping_handle_t s_ping;
 
+/* ---------- soglia in NVS ---------- */
+
 static void load_threshold(void)
 {
     nvs_handle_t h;
@@ -54,7 +81,6 @@ static void load_threshold(void)
         size_t l = sizeof(t);
         if (nvs_get_blob(h, "thr", &t, &l) == ESP_OK && l == sizeof(t) && t > 0) {
             s_threshold = t;
-            ESP_LOGI(TAG, "Soglia caricata: %.3f", t);
         }
         nvs_close(h);
     }
@@ -80,8 +106,9 @@ static void start_calibration(void)
     s_cal_n = 0;
     s_last_motion = 0;
     portEXIT_CRITICAL(&s_lock);
-    ESP_LOGI(TAG, "Calibrazione avviata: stanza vuota per 20 s");
 }
+
+/* ---------- CSI ---------- */
 
 static void csi_cb(void *ctx, wifi_csi_info_t *info)
 {
@@ -151,20 +178,22 @@ static void start_ping(esp_ip4_addr_t gw)
     esp_ping_callbacks_t cbs = {0};
     if (esp_ping_new_session(&cfg, &cbs, &s_ping) == ESP_OK) {
         esp_ping_start(s_ping);
-        ESP_LOGI(TAG, "Ping al gateway avviato");
     }
 }
+
+/* ---------- Wi-Fi ---------- */
 
 static void on_event(void *arg, esp_event_base_t base, int32_t id, void *data)
 {
     if (base == WIFI_EVENT && id == WIFI_EVENT_STA_START) {
-        esp_wifi_connect();
+        if (s_has_creds) esp_wifi_connect();
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
         s_have_bssid = false;
-        esp_wifi_connect();
+        xEventGroupClearBits(s_wifi_ev, CONNECTED_BIT);
+        if (s_has_creds) esp_wifi_connect();
     } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
         ip_event_got_ip_t *e = (ip_event_got_ip_t *)data;
-        ESP_LOGI(TAG, "IP: " IPSTR, IP2STR(&e->ip_info.ip));
+        snprintf(s_ip_str, sizeof(s_ip_str), IPSTR, IP2STR(&e->ip_info.ip));
         wifi_ap_record_t ap;
         if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) {
             memcpy(s_bssid, ap.bssid, 6);
@@ -173,8 +202,186 @@ static void on_event(void *arg, esp_event_base_t base, int32_t id, void *data)
         }
         start_ping(e->ip_info.gw);
         if (s_threshold >= NO_THR) start_calibration();
+        xEventGroupSetBits(s_wifi_ev, CONNECTED_BIT);
     }
 }
+
+static bool is_connected(void)
+{
+    return (xEventGroupGetBits(s_wifi_ev) & CONNECTED_BIT) != 0;
+}
+
+/* ---------- Improv Serial ---------- */
+
+static void imp_send(uint8_t type, const uint8_t *data, uint8_t len)
+{
+    uint8_t pkt[6 + 3 + 255 + 2];
+    memcpy(pkt, "IMPROV", 6);
+    pkt[6] = 1;
+    pkt[7] = type;
+    pkt[8] = len;
+    if (len) memcpy(pkt + 9, data, len);
+    uint8_t cs = 0;
+    for (int i = 0; i < 9 + len; i++) cs += pkt[i];
+    pkt[9 + len] = cs;
+    pkt[10 + len] = '\n';
+    usb_serial_jtag_write_bytes(pkt, 11 + len, pdMS_TO_TICKS(200));
+}
+
+static void imp_state(uint8_t st) { imp_send(IMP_TYPE_STATE, &st, 1); }
+static void imp_error(uint8_t err) { imp_send(IMP_TYPE_ERROR, &err, 1); }
+
+static void imp_result(uint8_t cmd, const char **strs, int n)
+{
+    uint8_t d[255];
+    int p = 2;
+    for (int i = 0; i < n; i++) {
+        size_t l = strlen(strs[i]);
+        if (l > 200) l = 200;
+        if (p + 1 + (int)l > (int)sizeof(d)) break;
+        d[p++] = (uint8_t)l;
+        memcpy(d + p, strs[i], l);
+        p += l;
+    }
+    d[0] = cmd;
+    d[1] = (uint8_t)(p - 2);
+    imp_send(IMP_TYPE_RESULT, d, (uint8_t)p);
+}
+
+static void imp_send_url(uint8_t cmd)
+{
+    char url[40];
+    snprintf(url, sizeof(url), "http://%s", s_ip_str);
+    const char *s[] = { url };
+    imp_result(cmd, s, 1);
+}
+
+static void imp_handle_wifi(const uint8_t *d, uint8_t len)
+{
+    if (len < 2) { imp_error(IMP_ERR_INVALID); return; }
+    uint8_t sl = d[0];
+    if (sl == 0 || sl > 32 || 1 + sl + 1 > len) { imp_error(IMP_ERR_INVALID); return; }
+    uint8_t pl = d[1 + sl];
+    if (pl > 63 || 2 + sl + pl > len) { imp_error(IMP_ERR_INVALID); return; }
+
+    wifi_config_t wc;
+    memset(&wc, 0, sizeof(wc));
+    memcpy(wc.sta.ssid, d + 1, sl);
+    memcpy(wc.sta.password, d + 2 + sl, pl);
+
+    imp_state(IMP_ST_PROVISIONING);
+    s_has_creds = true;
+    xEventGroupClearBits(s_wifi_ev, CONNECTED_BIT);
+    esp_wifi_disconnect();
+    esp_wifi_set_config(WIFI_IF_STA, &wc);
+    esp_wifi_connect();
+
+    EventBits_t b = xEventGroupWaitBits(s_wifi_ev, CONNECTED_BIT, pdFALSE, pdFALSE,
+                                        pdMS_TO_TICKS(25000));
+    if (b & CONNECTED_BIT) {
+        imp_state(IMP_ST_PROVISIONED);
+        imp_send_url(IMP_CMD_WIFI);
+    } else {
+        imp_error(IMP_ERR_CONNECT);
+        imp_state(IMP_ST_READY);
+    }
+}
+
+static void imp_handle_scan(void)
+{
+    wifi_scan_config_t sc = { .show_hidden = false };
+    if (esp_wifi_scan_start(&sc, true) == ESP_OK) {
+        uint16_t num = 20;
+        wifi_ap_record_t recs[20];
+        if (esp_wifi_scan_get_ap_records(&num, recs) == ESP_OK) {
+            for (int i = 0; i < num; i++) {
+                if (recs[i].ssid[0] == 0) continue;
+                bool dup = false;
+                for (int j = 0; j < i; j++) {
+                    if (strcmp((char *)recs[j].ssid, (char *)recs[i].ssid) == 0) { dup = true; break; }
+                }
+                if (dup) continue;
+                char rssi[8];
+                snprintf(rssi, sizeof(rssi), "%d", recs[i].rssi);
+                const char *s[] = { (char *)recs[i].ssid, rssi,
+                                    recs[i].authmode == WIFI_AUTH_OPEN ? "NO" : "YES" };
+                imp_result(IMP_CMD_SCAN, s, 3);
+            }
+        }
+    }
+    uint8_t end[2] = { IMP_CMD_SCAN, 0 };
+    imp_send(IMP_TYPE_RESULT, end, 2);
+}
+
+static void imp_handle_rpc(const uint8_t *d, uint8_t len)
+{
+    if (len < 2 || d[1] + 2 > len) { imp_error(IMP_ERR_INVALID); return; }
+    uint8_t cmd = d[0];
+    const uint8_t *data = d + 2;
+    uint8_t dlen = d[1];
+
+    switch (cmd) {
+    case IMP_CMD_WIFI:
+        imp_handle_wifi(data, dlen);
+        break;
+    case IMP_CMD_STATE:
+        if (is_connected()) {
+            imp_state(IMP_ST_PROVISIONED);
+            imp_send_url(IMP_CMD_STATE);
+        } else {
+            imp_state(IMP_ST_READY);
+        }
+        break;
+    case IMP_CMD_INFO: {
+        const char *s[] = { "XIAO WiFi Sense", esp_app_get_description()->version,
+                            "ESP32-S3", "wifisense" };
+        imp_result(IMP_CMD_INFO, s, 4);
+        break;
+    }
+    case IMP_CMD_SCAN:
+        imp_handle_scan();
+        break;
+    default:
+        imp_error(IMP_ERR_UNKNOWN_RPC);
+        break;
+    }
+}
+
+static void improv_task(void *arg)
+{
+    static const char hdr[] = "IMPROV";
+    uint8_t buf[6 + 3 + 255 + 1];
+    int pos = 0;
+    uint8_t b;
+    while (1) {
+        if (usb_serial_jtag_read_bytes(&b, 1, portMAX_DELAY) <= 0) continue;
+        if (pos < 6) {
+            if (b == (uint8_t)hdr[pos]) {
+                buf[pos++] = b;
+            } else {
+                pos = 0;
+                if (b == 'I') buf[pos++] = b;
+            }
+            continue;
+        }
+        buf[pos++] = b;
+        if (pos == 7 && b != 1) { pos = 0; continue; }
+        if (pos >= 9) {
+            uint8_t len = buf[8];
+            if (pos == 9 + len + 1) {
+                uint8_t cs = 0;
+                for (int i = 0; i < 9 + len; i++) cs += buf[i];
+                if (cs == buf[9 + len] && buf[7] == IMP_TYPE_RPC) {
+                    imp_handle_rpc(buf + 9, len);
+                }
+                pos = 0;
+            }
+        }
+        if (pos >= (int)sizeof(buf)) pos = 0;
+    }
+}
+
+/* ---------- HTTP ---------- */
 
 static esp_err_t h_index(httpd_req_t *r)
 {
@@ -229,6 +436,8 @@ static void start_http(void)
     httpd_register_uri_handler(srv, &u3);
 }
 
+/* ---------- LED, tasto, statistiche ---------- */
+
 static void monitor_task(void *arg)
 {
     bool was_cal = false;
@@ -245,14 +454,12 @@ static void monitor_task(void *arg)
         motion = !cal && thr < NO_THR && s_score > thr;
         portEXIT_CRITICAL(&s_lock);
 
-        if (was_cal && !cal) {
-            save_threshold(thr);
-            ESP_LOGI(TAG, "Calibrazione finita, soglia %.3f salvata", thr);
-        }
+        if (was_cal && !cal) save_threshold(thr);
         was_cal = cal;
 
-        if (cal) gpio_set_level(LED_GPIO, (now / 250000) & 1);
-        else gpio_set_level(LED_GPIO, motion ? 0 : 1);
+        if (!s_has_creds) gpio_set_level(LED_GPIO, (now / 1000000) & 1);      /* lento: da configurare */
+        else if (cal) gpio_set_level(LED_GPIO, (now / 250000) & 1);           /* veloce: calibrazione */
+        else gpio_set_level(LED_GPIO, motion ? 0 : 1);                        /* acceso: movimento */
 
         if (now - last_rate >= 1000000) {
             uint32_t c = s_pkt_count;
@@ -280,6 +487,12 @@ void app_main(void)
         ESP_ERROR_CHECK(nvs_flash_init());
     }
     load_threshold();
+    s_wifi_ev = xEventGroupCreate();
+
+    /* USB seriale con driver: serve per ricevere i comandi Improv */
+    usb_serial_jtag_driver_config_t ucfg = USB_SERIAL_JTAG_DRIVER_CONFIG_DEFAULT();
+    ESP_ERROR_CHECK(usb_serial_jtag_driver_install(&ucfg));
+    esp_vfs_usb_serial_jtag_use_driver();
 
     gpio_config_t led = { .pin_bit_mask = 1ULL << LED_GPIO, .mode = GPIO_MODE_OUTPUT };
     gpio_config(&led);
@@ -295,15 +508,17 @@ void app_main(void)
 
     wifi_init_config_t icfg = WIFI_INIT_CONFIG_DEFAULT();
     ESP_ERROR_CHECK(esp_wifi_init(&icfg));
+    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
+
+    /* Le credenziali salvate dalla pagina web restano nella flash del Wi-Fi */
+    wifi_config_t cur;
+    memset(&cur, 0, sizeof(cur));
+    if (esp_wifi_get_config(WIFI_IF_STA, &cur) == ESP_OK && cur.sta.ssid[0] != 0) {
+        s_has_creds = true;
+    }
+
     ESP_ERROR_CHECK(esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, on_event, NULL));
     ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, on_event, NULL));
-
-    wifi_config_t wc;
-    memset(&wc, 0, sizeof(wc));
-    strlcpy((char *)wc.sta.ssid, WIFI_SSID, sizeof(wc.sta.ssid));
-    strlcpy((char *)wc.sta.password, WIFI_PASS, sizeof(wc.sta.password));
-    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
-    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wc));
     ESP_ERROR_CHECK(esp_wifi_start());
     esp_wifi_set_ps(WIFI_PS_NONE);
 
@@ -328,4 +543,5 @@ void app_main(void)
 
     start_http();
     xTaskCreate(monitor_task, "monitor", 4096, NULL, 5, NULL);
+    xTaskCreate(improv_task, "improv", 6144, NULL, 5, NULL);
 }
