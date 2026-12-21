@@ -1,0 +1,34 @@
+name: Build firmware
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Genera secrets.h
+        env:
+          WIFI_SSID: ${{ secrets.WIFI_SSID }}
+          WIFI_PASS: ${{ secrets.WIFI_PASS }}
+        run: |
+          python3 - <<'PY'
+          import os, json, sys
+          ssid = os.environ.get("WIFI_SSID", "")
+          pw = os.environ.get("WIFI_PASS", "")
+          if not ssid:
+              sys.exit("Manca il secret WIFI_SSID")
+          with open("main/secrets.h", "w") as f:
+              f.write("#pragma once\n")
+              f.write("#define WIFI_SSID " + json.dumps(ssid) + "\n")
+              f.write("#define WIFI_PASS " + json.dumps(pw) + "\n")
+          PY
+      - uses: espressif/esp-idf-ci-action@v1
+        with:
+          esp_idf_version: v5.3
+          target: esp32s3
+          command: "bash tools/build.sh"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wifisense-firmware
+          path: build/wifisense-merged.bin

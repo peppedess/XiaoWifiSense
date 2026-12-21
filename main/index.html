@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>WiFi Sense</title>
+<style>
+body{font-family:system-ui,sans-serif;background:#111;color:#eee;margin:0;padding:16px}
+h1{font-size:20px;margin:0 0 8px}
+.st{font-size:34px;font-weight:700;margin:8px 0}
+.on{color:#4ade80}.off{color:#888}
+.row{color:#aaa;font-size:14px;margin-bottom:12px}
+canvas{width:100%;height:220px;background:#1b1b1b;border-radius:10px}
+button{margin-top:14px;padding:12px 16px;font-size:16px;border:0;border-radius:10px;background:#2563eb;color:#fff;width:100%}
+</style>
+</head>
+<body>
+<h1>XIAO WiFi Sense</h1>
+<div id="st" class="st off">...</div>
+<div id="info" class="row"></div>
+<canvas id="c" width="600" height="220"></canvas>
+<button onclick="cal()">Ricalibra (esci dalla stanza per 20 s)</button>
+<script>
+const H=[],N=150,c=document.getElementById('c'),x=c.getContext('2d');
+async function tick(){
+  try{
+    const s=await (await fetch('/api/state')).json();
+    H.push(s); if(H.length>N) H.shift();
+    const st=document.getElementById('st');
+    st.textContent=s.calibrating?'Calibrazione…':s.motion?'Movimento':s.presence?'Presenza':'Stanza vuota';
+    st.className='st '+((s.motion||s.presence)?'on':'off');
+    document.getElementById('info').textContent=
+      `score ${s.score.toFixed(2)} · soglia ${s.threshold.toFixed(2)} · ${s.rate.toFixed(0)} pkt/s · RSSI ${s.rssi} dBm`;
+    draw();
+  }catch(e){}
+}
+function draw(){
+  const w=c.width,h=c.height; x.clearRect(0,0,w,h);
+  let m=1; for(const s of H) m=Math.max(m,s.score*1.2,s.threshold*1.5);
+  const t=H.length?H[H.length-1].threshold:0;
+  x.strokeStyle='#f87171'; x.lineWidth=1; x.beginPath();
+  x.moveTo(0,h-t/m*h); x.lineTo(w,h-t/m*h); x.stroke();
+  x.strokeStyle='#60a5fa'; x.lineWidth=2; x.beginPath();
+  H.forEach((s,i)=>{const px=i*w/(N-1),py=h-s.score/m*h; i?x.lineTo(px,py):x.moveTo(px,py);});
+  x.stroke();
+}
+async function cal(){ await fetch('/api/calibrate',{method:'POST'}); }
+setInterval(tick,400); tick();
+</script>
+</body>
+</html>
