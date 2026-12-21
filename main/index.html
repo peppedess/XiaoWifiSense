@@ -24,7 +24,7 @@ select{background:#2a2f37;color:#eee}
 .card{background:#181b21;border-radius:14px;padding:16px;margin-top:16px}
 .cls{display:grid;grid-template-columns:1fr auto auto;gap:10px;align-items:center;padding:8px 0;border-bottom:1px solid #262a31}
 .cls:last-child{border-bottom:0}
-.cnt{color:#aaa;font-variant-numeric:tabular-nums}
+.cnt{color:#aaa;font-variant-numeric:tabular-nums;text-align:right;font-size:14px}
 .bars{margin-top:6px}
 .bar{display:grid;grid-template-columns:90px 1fr 44px;gap:8px;align-items:center;font-size:14px;margin:4px 0}
 .bar i{display:block;height:10px;border-radius:5px;background:#2563eb}
@@ -36,6 +36,7 @@ select{background:#2a2f37;color:#eee}
 #rec{font-size:18px;font-weight:600;color:#fbbf24;min-height:24px;margin-top:8px}
 #msg{font-size:14px;color:#ccc;margin-top:10px;white-space:pre-line}
 .hint{font-size:13px;color:#8b929b;margin-top:8px}
+#file{display:none}
 </style>
 </head>
 <body>
@@ -49,8 +50,8 @@ select{background:#2a2f37;color:#eee}
 <div class="card">
   <h2>Addestramento</h2>
   <div class="opts">
-    <label>Durata<select id="secs"><option value="30">30 s</option><option value="60" selected>60 s</option><option value="120">120 s</option></select></label>
-    <label>Attesa prima di iniziare<select id="delay"><option value="0">subito</option><option value="10" selected>10 s</option><option value="20">20 s</option><option value="30">30 s</option></select></label>
+    <label>Durata<select id="secs"><option value="30">30 s</option><option value="60" selected>60 s</option><option value="120">120 s</option><option value="300">5 min</option></select></label>
+    <label>Attesa prima di iniziare<select id="delay"><option value="0">subito</option><option value="10" selected>10 s</option><option value="20">20 s</option><option value="30">30 s</option><option value="60">60 s</option></select></label>
   </div>
   <div id="classes"></div>
   <div id="rec"></div>
@@ -59,28 +60,58 @@ select{background:#2a2f37;color:#eee}
     <button id="sendBtn" disabled>Invia alla scheda</button>
   </div>
   <div class="btns">
+    <button class="sec" id="importBtn">Importa CSV</button>
     <button class="sec" id="csvBtn">Esporta CSV</button>
     <button class="sec" id="stopBtn">Ferma registrazione</button>
-    <button class="warn" id="clearBtn">Cancella dati</button>
+  </div>
+  <div class="btns">
+    <button class="warn" id="clearBtn">Cancella tutti i dati</button>
     <button class="warn" id="dropBtn">Rimuovi modello</button>
   </div>
+  <input type="file" id="file" accept=".csv,text/csv">
   <div id="msg"></div>
-  <div class="hint">I dati registrati restano sulla scheda fino al riavvio: esporta il CSV se vuoi conservarli.</div>
+  <div class="hint">Le registrazioni si accumulano in questo browser tra un addestramento e l'altro, anche dopo un riavvio della scheda. Ogni registrazione conta come una sessione: per la verifica il modello viene provato sull'ultima sessione di ogni classe, che non ha mai visto.</div>
 </div>
 
 <script>
 {
 const NAMES = ['Vuoto', 'Movimento', 'Fermo'];
-const HINTS = ['esci dalla stanza', 'cammina per la stanza', 'stai seduto o in piedi fermo'];
-const F = 21, H = 16, C = 3, MAGIC = 0x4D4C5357;
+const HINTS = ['esci dalla stanza; ripeti in momenti diversi', 'cammina per la stanza', 'stai seduto o in piedi fermo, in punti diversi'];
+const F = 21, H = 16, C = 3, MAGIC = 0x4D4C5357, KEY = 'wifisense-data-v1';
 const $ = id => document.getElementById(id);
 const hist = [], N = 150;
 const cv = $('c'), cx = cv.getContext('2d');
 let state = null, trained = null;
 
+/* dati salvati nel browser: righe [sessione, etichetta, f0..f20] */
+let store = [];
+try { store = JSON.parse(localStorage.getItem(KEY) || '[]'); } catch (e) { store = []; }
+const saveStore = () => { try { localStorage.setItem(KEY, JSON.stringify(store)); } catch (e) { msg('Spazio del browser pieno: esporta il CSV.'); } };
+const nextSession = () => store.reduce((m, r) => Math.max(m, r[0]), 0) + 1;
+
+/* righe [etichetta, f...] in ordine: ogni blocco consecutivo con la stessa etichetta è una sessione */
+function addRuns(rows) {
+  let s = nextSession(), prev = null, n = 0;
+  for (const r of rows) {
+    if (r.length !== F + 1 || r.some(v => !Number.isFinite(v)) || r[0] < 0 || r[0] >= C) continue;
+    if (prev !== null && r[0] !== prev) s++;
+    prev = r[0];
+    store.push([s, ...r]); n++;
+  }
+  saveStore();
+  return n;
+}
+
+const parseCsv = t => {
+  const lines = t.trim().split('\n').filter(Boolean);
+  const head = lines.shift().split(',');
+  const hasSession = head[0] === 'session';
+  return lines.map(l => l.split(',').map(Number)).map(r => ({ r: hasSession ? r.slice(1) : r, s: hasSession ? r[0] : null }));
+};
+
 $('classes').innerHTML = NAMES.map((n, i) =>
   `<div class="cls"><div><b>${n}</b><div class="hint">${HINTS[i]}</div></div>` +
-  `<span class="cnt" id="cnt${i}">0</span><button data-l="${i}">Registra</button></div>`).join('');
+  `<span class="cnt" id="cnt${i}">0 s</span><button data-l="${i}">Registra</button></div>`).join('');
 
 const post = (u) => fetch(u, { method: 'POST' }).then(r => r.json());
 const msg = t => { $('msg').textContent = t; };
@@ -94,17 +125,51 @@ $('classes').addEventListener('click', async e => {
 $('stopBtn').onclick = () => post('/api/record?label=-1');
 $('calBtn').onclick = () => post('/api/calibrate');
 $('clearBtn').onclick = async () => {
-  if (!window.confirm('Cancellare tutti i dati registrati sulla scheda?')) return;
-  await post('/api/dataset/clear'); msg('Dati cancellati.');
+  if (!window.confirm('Cancellare tutti i dati, sia nel browser sia sulla scheda? Esporta prima il CSV se vuoi conservarli.')) return;
+  await post('/api/dataset/clear');
+  store = []; saveStore(); msg('Dati cancellati.');
 };
 $('dropBtn').onclick = async () => { await post('/api/model/clear'); msg('Modello rimosso: la scheda torna a usare la soglia.'); };
 
-$('csvBtn').onclick = async () => {
+/* sposta nel browser quello che la scheda ha registrato */
+async function pullDevice() {
   const t = await (await fetch('/api/dataset')).text();
+  const rows = parseCsv(t).map(x => x.r);
+  if (!rows.length) return 0;
+  const n = addRuns(rows);
+  await post('/api/dataset/clear');
+  return n;
+}
+
+$('csvBtn').onclick = async () => {
+  try { await pullDevice(); } catch (e) { }
+  const head = 'session,label,' + Array.from({ length: F }, (_, i) => 'f' + i).join(',');
+  const t = head + '\n' + store.map(r => r.join(',')).join('\n') + '\n';
   const a = document.createElement('a');
   a.href = URL.createObjectURL(new Blob([t], { type: 'text/csv' }));
   a.download = 'wifisense-dati.csv';
   document.body.appendChild(a); a.click(); a.remove();
+};
+
+$('importBtn').onclick = () => $('file').click();
+$('file').onchange = async () => {
+  const f = $('file').files[0]; if (!f) return;
+  const items = parseCsv(await f.text());
+  let n = 0;
+  if (items.length && items[0].s !== null) {
+    const base = nextSession(), map = new Map();
+    for (const it of items) {
+      const r = it.r;
+      if (r.length !== F + 1 || r.some(v => !Number.isFinite(v)) || r[0] < 0 || r[0] >= C) continue;
+      if (!map.has(it.s)) map.set(it.s, base + map.size);
+      store.push([map.get(it.s), ...r]); n++;
+    }
+    saveStore();
+  } else {
+    n = addRuns(items.map(it => it.r));
+  }
+  $('file').value = '';
+  msg(`Importati ${n} campioni.`);
 };
 
 async function tick() {
@@ -121,7 +186,11 @@ async function tick() {
     $('info').textContent = `${s.model ? 'modello attivo' : 'solo soglia'} · score ${s.score.toFixed(2)} · soglia ${s.threshold.toFixed(2)} · ${s.rate.toFixed(0)} pkt/s · RSSI ${s.rssi} dBm`;
     $('probs').innerHTML = s.model ? NAMES.map((n, i) =>
       `<div class="bar"><span>${n}</span><div><i style="width:${(s.p[i] * 100).toFixed(0)}%"></i></div><span>${(s.p[i] * 100).toFixed(0)}%</span></div>`).join('') : '';
-    s.counts.forEach((c, i) => { $('cnt' + i).textContent = c + ' s'; });
+    for (let i = 0; i < C; i++) {
+      const rs = store.filter(r => r[1] === i);
+      const sess = new Set(rs.map(r => r[0])).size;
+      $('cnt' + i).textContent = `${rs.length + s.counts[i]} s · ${sess} sess.` + (s.counts[i] ? ` (+${s.counts[i]} nuovi)` : '');
+    }
     $('rec').textContent = s.rec >= 0
       ? (s.wait > 0 ? `"${NAMES[s.rec]}" parte tra ${s.wait} s…` : `Registro "${NAMES[s.rec]}": ancora ${s.left} s`)
       : '';
@@ -144,14 +213,39 @@ function draw() {
 
 function randn() { let u = 0, v = 0; while (!u) u = Math.random(); while (!v) v = Math.random(); return Math.sqrt(-2 * Math.log(u)) * Math.cos(2 * Math.PI * v); }
 
-function trainModel(rows) {
-  const tr = [], va = [];
+/* il canale Wi-Fi "a riposo" cambia lentamente nel tempo: simuliamo questa deriva
+   spostando insieme le feature statiche (forma del canale e RSSI) di ogni copia */
+function augment(r) {
+  /* r = [etichetta, f0..f20]: la feature k sta in r[k + 1] */
+  const out = r.slice();
+  for (let k = 3; k <= 10; k++) out[k + 1] = r[k + 1] * (1 + randn() * 0.012);
+  out[20] = r[20] + randn() * 0.7;
+  for (const k of [0, 1, 2, 11, 12, 13, 14, 15, 16, 17, 18]) out[k + 1] = r[k + 1] * (1 + randn() * 0.04);
+  return out;
+}
+
+function splitData(rows) {
+  const tr = [], va = [], notes = [];
   for (let c = 0; c < C; c++) {
-    const r = rows.filter(x => x[0] === c);
-    if (r.length < 15) throw new Error(`Servono almeno 15 s di "${NAMES[c]}" (ora ${r.length}).`);
-    const k = Math.floor(r.length * 0.8);
-    tr.push(...r.slice(0, k)); va.push(...r.slice(k));
+    const rs = rows.filter(r => r[1] === c);
+    if (rs.length < 15) throw new Error(`Servono almeno 15 s di "${NAMES[c]}" (ora ${rs.length}).`);
+    const sess = [...new Set(rs.map(r => r[0]))];
+    if (sess.length >= 2) {
+      const last = sess[sess.length - 1];
+      tr.push(...rs.filter(r => r[0] !== last)); va.push(...rs.filter(r => r[0] === last));
+    } else {
+      const k = Math.floor(rs.length * 0.8);
+      tr.push(...rs.slice(0, k)); va.push(...rs.slice(k));
+      notes.push(NAMES[c]);
+    }
   }
+  return { tr, va, notes };
+}
+
+function trainModel(rows, forFinal) {
+  const base = rows.map(r => r.slice(1));
+  const tr = [];
+  for (const r of base) { tr.push(r); for (let k = 0; k < 3; k++) tr.push(augment(r)); }
   const mu = new Array(F).fill(0), sd = new Array(F).fill(0);
   for (const r of tr) for (let i = 0; i < F; i++) mu[i] += r[i + 1] / tr.length;
   for (const r of tr) for (let i = 0; i < F; i++) sd[i] += (r[i + 1] - mu[i]) ** 2 / tr.length;
@@ -159,7 +253,7 @@ function trainModel(rows) {
   const norm = r => r.slice(1).map((v, i) => (v - mu[i]) / sd[i]);
   const X = tr.map(norm), Y = tr.map(r => r[0]);
   const cnt = new Array(C).fill(0); Y.forEach(y => cnt[y]++);
-  const cw = cnt.map(n => Y.length / (C * n));
+  const cw = cnt.map(n => n ? Y.length / (C * n) : 0);
   const wsum = Y.reduce((a, y) => a + cw[y], 0);
 
   const P = {
@@ -170,7 +264,7 @@ function trainModel(rows) {
   };
   const M = {}, V = {};
   for (const k in P) { M[k] = new Float64Array(P[k].length); V[k] = new Float64Array(P[k].length); }
-  const lr = 0.01, b1m = 0.9, b2m = 0.999, eps = 1e-8, l2 = 1e-3;
+  const lr = 0.01, b1m = 0.9, b2m = 0.999, eps = 1e-8, l2 = 3e-3;
   const hp = new Float64Array(H), hh = new Float64Array(H), z = new Float64Array(C), dz = new Float64Array(C), dh = new Float64Array(H);
 
   const forward = x => {
@@ -182,7 +276,7 @@ function trainModel(rows) {
     return z;
   };
 
-  const EPOCHS = 400;
+  const EPOCHS = 300;
   for (let ep = 1; ep <= EPOCHS; ep++) {
     const G = {}; for (const k in P) G[k] = new Float64Array(P[k].length);
     for (let n = 0; n < X.length; n++) {
@@ -203,12 +297,16 @@ function trainModel(rows) {
     }
   }
 
-  const acc = rs => {
-    const ok = new Array(C).fill(0), tot = new Array(C).fill(0);
-    for (const r of rs) { const p = forward(norm(r)); let b = 0; for (let c = 1; c < C; c++) if (p[c] > p[b]) b = c; tot[r[0]]++; if (b === r[0]) ok[r[0]]++; }
-    return NAMES.map((n, c) => `${n}: ${tot[c] ? Math.round(ok[c] / tot[c] * 100) : 0}%`).join(' · ');
+  const evaluate = rs => {
+    const ok = new Array(C).fill(0), tot = new Array(C).fill(0), conf = Array.from({ length: C }, () => new Array(C).fill(0));
+    for (const r0 of rs) { const r = r0.slice(1), p = forward(norm(r)); let b = 0; for (let c = 1; c < C; c++) if (p[c] > p[b]) b = c; tot[r[0]]++; conf[r[0]][b]++; if (b === r[0]) ok[r[0]]++; }
+    return NAMES.map((n, c) => {
+      if (!tot[c]) return `${n}: nessun dato`;
+      const wrong = conf[c].map((k, j) => j !== c && k ? `${k} come ${NAMES[j]}` : '').filter(Boolean).join(', ');
+      return `${n}: ${Math.round(ok[c] / tot[c] * 100)}%` + (wrong ? ` (sbaglia ${wrong})` : '');
+    }).join('\n');
   };
-  return { mu, sd, P, report: `Addestrato su ${tr.length} s, verificato su ${va.length} s mai visti.\nPrecisione sui dati di verifica: ${acc(va)}` };
+  return { mu, sd, P, evaluate, n: base.length };
 }
 
 function packModel(m) {
@@ -221,13 +319,21 @@ function packModel(m) {
 
 $('trainBtn').onclick = async () => {
   try {
-    $('trainBtn').disabled = true; msg('Scarico i dati dalla scheda…');
-    const t = await (await fetch('/api/dataset')).text();
-    const rows = t.trim().split('\n').slice(1).filter(Boolean).map(l => l.split(',').map(Number));
-    msg(`Addestro su ${rows.length} campioni…`);
+    $('trainBtn').disabled = true; $('sendBtn').disabled = true;
+    msg('Scarico i nuovi dati dalla scheda…');
+    await pullDevice();
+    const { tr, va, notes } = splitData(store);
+    msg(`Verifica: addestro su ${tr.length} s e provo su ${va.length} s…`);
     await new Promise(r => setTimeout(r, 50));
-    trained = trainModel(rows);
-    msg(trained.report + '\n\nSe ti va bene, premi "Invia alla scheda".');
+    const check = trainModel(tr);
+    const report = check.evaluate(va);
+    msg('Addestro il modello finale su tutti i dati…');
+    await new Promise(r => setTimeout(r, 50));
+    trained = trainModel(store);
+    let txt = `Precisione su sessioni mai viste:\n${report}`;
+    if (notes.length) txt += `\n\nPer ${notes.join(', ')} c'è una sola sessione: la verifica è poco affidabile. Registra di nuovo in un altro momento.`;
+    txt += `\n\nModello finale addestrato su ${trained.n} s. Premi "Invia alla scheda" per usarlo.`;
+    msg(txt);
     $('sendBtn').disabled = false;
   } catch (e) { msg(e.message); }
   finally { $('trainBtn').disabled = false; }
@@ -237,7 +343,7 @@ $('sendBtn').onclick = async () => {
   if (!trained) return;
   const r = await fetch('/api/model', { method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: packModel(trained) });
   const j = await r.json().catch(() => ({ ok: false }));
-  msg(j.ok ? 'Modello caricato sulla scheda: da ora riconosce Vuoto, Movimento e Fermo.' : 'Errore: ' + (j.error || r.status));
+  msg(j.ok ? 'Modello caricato sulla scheda.' : 'Errore: ' + (j.error || r.status));
 };
 
 setInterval(tick, 500); tick();
