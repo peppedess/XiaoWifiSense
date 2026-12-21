@@ -17,7 +17,7 @@
 #include "lwip/ip_addr.h"
 #include "driver/gpio.h"
 #include "driver/usb_serial_jtag.h"
-#include "esp_vfs_usb_serial_jtag.h"
+#include "driver/usb_serial_jtag_vfs.h"
 #include "mdns.h"
 
 #define TAG "wifisense"
@@ -492,7 +492,7 @@ void app_main(void)
     /* USB seriale con driver: serve per ricevere i comandi Improv */
     usb_serial_jtag_driver_config_t ucfg = USB_SERIAL_JTAG_DRIVER_CONFIG_DEFAULT();
     ESP_ERROR_CHECK(usb_serial_jtag_driver_install(&ucfg));
-    esp_vfs_usb_serial_jtag_use_driver();
+    usb_serial_jtag_vfs_use_driver();
 
     gpio_config_t led = { .pin_bit_mask = 1ULL << LED_GPIO, .mode = GPIO_MODE_OUTPUT };
     gpio_config(&led);
