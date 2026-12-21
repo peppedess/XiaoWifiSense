@@ -1,5 +1,6 @@
 #include <string.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <math.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -31,6 +32,34 @@
 
 #define CONNECTED_BIT BIT0
 
+/* ---------- modello e dataset ---------- */
+#define NF        21            /* feature per finestra da 1 s */
+#define MH        16            /* neuroni nascosti */
+#define MC        3             /* classi */
+#define DS_MAX    900           /* campioni registrabili (15 minuti) */
+#define MODEL_MAGIC 0x4D4C5357u /* "WSLM" */
+
+static const char *CLASS_NAMES[MC] = { "Vuoto", "Movimento", "Fermo" };
+
+typedef struct {
+    uint32_t magic, nf, nh, nc;
+    float mu[NF], sd[NF];
+    float w1[MH * NF], b1[MH];
+    float w2[MC * MH], b2[MC];
+} model_t;
+
+typedef struct {
+    int8_t label;
+    float f[NF];
+} sample_t;
+
+typedef struct {
+    uint32_t n;
+    float dsum, dsq, dmax;
+    float asum[NSUB], asq[NSUB];
+    float rsum, rsq;
+} acc_t;
+
 /* ---------- Improv Serial (configurazione Wi-Fi dalla pagina web) ---------- */
 #define IMP_TYPE_STATE      0x01
 #define IMP_TYPE_ERROR      0x02
@@ -39,7 +68,6 @@
 #define IMP_ST_READY        0x02
 #define IMP_ST_PROVISIONING 0x03
 #define IMP_ST_PROVISIONED  0x04
-#define IMP_ERR_NONE        0x00
 #define IMP_ERR_INVALID     0x01
 #define IMP_ERR_UNKNOWN_RPC 0x02
 #define IMP_ERR_CONNECT     0x03
@@ -71,7 +99,18 @@ static volatile float s_rate;
 static volatile int s_rssi;
 static esp_ping_handle_t s_ping;
 
-/* ---------- soglia in NVS ---------- */
+static acc_t s_acc;
+static sample_t *s_ds;
+static volatile int s_ds_n;
+static volatile int s_rec_label = -1;
+static volatile int64_t s_rec_start, s_rec_end;
+
+static model_t s_model;
+static volatile bool s_model_ok;
+static float s_probs[MC];
+static volatile int s_cls = -1;
+
+/* ---------- NVS ---------- */
 
 static void load_threshold(void)
 {
@@ -94,6 +133,40 @@ static void save_threshold(float t)
         nvs_commit(h);
         nvs_close(h);
     }
+}
+
+static bool model_valid(const model_t *m)
+{
+    if (m->magic != MODEL_MAGIC || m->nf != NF || m->nh != MH || m->nc != MC) return false;
+    for (int i = 0; i < NF; i++) {
+        if (!(m->sd[i] > 0) || !isfinite(m->mu[i])) return false;
+    }
+    return true;
+}
+
+static void load_model(void)
+{
+    nvs_handle_t h;
+    if (nvs_open("ws", NVS_READONLY, &h) == ESP_OK) {
+        size_t l = sizeof(s_model);
+        if (nvs_get_blob(h, "model", &s_model, &l) == ESP_OK && l == sizeof(s_model) &&
+            model_valid(&s_model)) {
+            s_model_ok = true;
+        }
+        nvs_close(h);
+    }
+}
+
+static esp_err_t save_model(const model_t *m)
+{
+    nvs_handle_t h;
+    esp_err_t err = nvs_open("ws", NVS_READWRITE, &h);
+    if (err != ESP_OK) return err;
+    if (m) err = nvs_set_blob(h, "model", m, sizeof(*m));
+    else err = nvs_erase_key(h, "model");
+    if (err == ESP_OK || err == ESP_ERR_NVS_NOT_FOUND) err = nvs_commit(h);
+    nvs_close(h);
+    return err;
 }
 
 static void start_calibration(void)
@@ -119,7 +192,7 @@ static void csi_cb(void *ctx, wifi_csi_info_t *info)
     if (n > NSUB) n = NSUB;
     if (n < 16) return;
 
-    float amp[NSUB];
+    float amp[NSUB] = {0};
     float sum = 0;
     for (int i = 0; i < n; i++) {
         float im = info->buf[2 * i];
@@ -140,8 +213,20 @@ static void csi_cb(void *ctx, wifi_csi_info_t *info)
     s_pkt_count++;
     if (first) return;
 
+    float rssi = info->rx_ctrl.rssi;
     int64_t now = esp_timer_get_time();
     portENTER_CRITICAL(&s_lock);
+    s_acc.n++;
+    s_acc.dsum += diff;
+    s_acc.dsq += diff * diff;
+    if (diff > s_acc.dmax) s_acc.dmax = diff;
+    for (int i = 0; i < NSUB; i++) {
+        s_acc.asum[i] += amp[i];
+        s_acc.asq[i] += amp[i] * amp[i];
+    }
+    s_acc.rsum += rssi;
+    s_acc.rsq += rssi * rssi;
+
     s_score = 0.9f * s_score + 0.1f * diff * 100.0f;
     if (s_calibrating) {
         int64_t el = now - s_calib_start;
@@ -163,6 +248,96 @@ static void csi_cb(void *ctx, wifi_csi_info_t *info)
         s_last_motion = now;
     }
     portEXIT_CRITICAL(&s_lock);
+}
+
+/* ---------- feature e inferenza ---------- */
+
+static void compute_features(const acc_t *a, float *f)
+{
+    float n = (float)a->n;
+    float dm = a->dsum / n;
+    float dv = a->dsq / n - dm * dm;
+    if (dv < 0) dv = 0;
+    f[0] = dm * 100.0f;
+    f[1] = sqrtf(dv) * 100.0f;
+    f[2] = a->dmax * 100.0f;
+    for (int g = 0; g < 8; g++) {
+        float ms = 0, ss = 0;
+        for (int k = g * 8; k < g * 8 + 8; k++) {
+            float m = a->asum[k] / n;
+            float v = a->asq[k] / n - m * m;
+            if (v < 0) v = 0;
+            ms += m;
+            ss += sqrtf(v);
+        }
+        f[3 + g] = ms / 8.0f * 100.0f;
+        f[11 + g] = ss / 8.0f * 1000.0f;
+    }
+    float rm = a->rsum / n;
+    float rv = a->rsq / n - rm * rm;
+    if (rv < 0) rv = 0;
+    f[19] = rm;
+    f[20] = sqrtf(rv);
+}
+
+static void infer(const float *f)
+{
+    const model_t *m = &s_model;
+    float x[NF], h[MH], z[MC];
+    for (int i = 0; i < NF; i++) x[i] = (f[i] - m->mu[i]) / m->sd[i];
+    for (int j = 0; j < MH; j++) {
+        float s = m->b1[j];
+        for (int i = 0; i < NF; i++) s += m->w1[j * NF + i] * x[i];
+        h[j] = s > 0 ? s : 0;
+    }
+    float zmax = -1e30f;
+    for (int c = 0; c < MC; c++) {
+        float s = m->b2[c];
+        for (int j = 0; j < MH; j++) s += m->w2[c * MH + j] * h[j];
+        z[c] = s;
+        if (s > zmax) zmax = s;
+    }
+    float tot = 0;
+    for (int c = 0; c < MC; c++) {
+        z[c] = expf(z[c] - zmax);
+        tot += z[c];
+    }
+    int best = 0;
+    for (int c = 0; c < MC; c++) {
+        float p = z[c] / tot;
+        s_probs[c] = (s_cls < 0) ? p : 0.5f * s_probs[c] + 0.5f * p;
+    }
+    for (int c = 1; c < MC; c++) {
+        if (s_probs[c] > s_probs[best]) best = c;
+    }
+    s_cls = best;
+}
+
+static void process_window(int64_t now)
+{
+    acc_t a;
+    portENTER_CRITICAL(&s_lock);
+    a = s_acc;
+    memset(&s_acc, 0, sizeof(s_acc));
+    portEXIT_CRITICAL(&s_lock);
+    if (a.n < 10) return;
+
+    float f[NF];
+    compute_features(&a, f);
+
+    if (s_model_ok) infer(f);
+
+    int lab = s_rec_label;
+    if (lab >= 0) {
+        if (now >= s_rec_end) {
+            s_rec_label = -1;
+        } else if (now >= s_rec_start && s_ds && s_ds_n < DS_MAX) {
+            sample_t *s = &s_ds[s_ds_n];
+            s->label = (int8_t)lab;
+            memcpy(s->f, f, sizeof(f));
+            s_ds_n = s_ds_n + 1;
+        }
+    }
 }
 
 static void start_ping(esp_ip4_addr_t gw)
@@ -383,6 +558,13 @@ static void improv_task(void *arg)
 
 /* ---------- HTTP ---------- */
 
+static esp_err_t send_json(httpd_req_t *r, const char *s)
+{
+    httpd_resp_set_type(r, "application/json");
+    httpd_resp_set_hdr(r, "Cache-Control", "no-store");
+    return httpd_resp_send(r, s, HTTPD_RESP_USE_STRLEN);
+}
+
 static esp_err_t h_index(httpd_req_t *r)
 {
     httpd_resp_set_type(r, "text/html");
@@ -402,46 +584,176 @@ static esp_err_t h_state(httpd_req_t *r)
     last = s_last_motion;
     portEXIT_CRITICAL(&s_lock);
 
+    bool model = s_model_ok;
+    int cls = s_cls;
     bool motion = !cal && thr < NO_THR && score > thr;
     bool presence = !cal && last != 0 && (now - last) < HOLD_US;
-    char buf[256];
+    if (model && cls >= 0) {
+        motion = motion || cls == 1;
+        presence = cls != 0;
+    }
+
+    int counts[MC] = {0};
+    int n = s_ds_n;
+    for (int i = 0; i < n; i++) {
+        int l = s_ds[i].label;
+        if (l >= 0 && l < MC) counts[l]++;
+    }
+
+    int rec = s_rec_label;
+    int wait = 0, left = 0;
+    if (rec >= 0) {
+        wait = s_rec_start > now ? (int)((s_rec_start - now) / 1000000) + 1 : 0;
+        left = s_rec_end > now ? (int)((s_rec_end - now) / 1000000) + 1 : 0;
+    }
+
+    char buf[512];
     snprintf(buf, sizeof(buf),
              "{\"motion\":%s,\"presence\":%s,\"calibrating\":%s,"
-             "\"score\":%.3f,\"threshold\":%.3f,\"rate\":%.1f,\"rssi\":%d}",
+             "\"score\":%.3f,\"threshold\":%.3f,\"rate\":%.1f,\"rssi\":%d,"
+             "\"model\":%s,\"cls\":%d,\"label\":\"%s\",\"p\":[%.3f,%.3f,%.3f],"
+             "\"rec\":%d,\"wait\":%d,\"left\":%d,\"counts\":[%d,%d,%d],\"max\":%d}",
              motion ? "true" : "false", presence ? "true" : "false",
              cal ? "true" : "false", score, thr < NO_THR ? thr : 0.0f,
-             s_rate, s_rssi);
-    httpd_resp_set_type(r, "application/json");
-    httpd_resp_set_hdr(r, "Cache-Control", "no-store");
-    return httpd_resp_send(r, buf, HTTPD_RESP_USE_STRLEN);
+             s_rate, s_rssi,
+             model ? "true" : "false", model ? cls : -1,
+             (model && cls >= 0) ? CLASS_NAMES[cls] : "",
+             s_probs[0], s_probs[1], s_probs[2],
+             rec, wait, left, counts[0], counts[1], counts[2], DS_MAX);
+    return send_json(r, buf);
 }
 
 static esp_err_t h_cal(httpd_req_t *r)
 {
     start_calibration();
-    httpd_resp_set_type(r, "application/json");
-    return httpd_resp_sendstr(r, "{\"ok\":true}");
+    return send_json(r, "{\"ok\":true}");
+}
+
+static int query_int(const char *q, const char *key, int def, int lo, int hi)
+{
+    char v[12];
+    if (httpd_query_key_value(q, key, v, sizeof(v)) != ESP_OK) return def;
+    int x = atoi(v);
+    if (x < lo) x = lo;
+    if (x > hi) x = hi;
+    return x;
+}
+
+static esp_err_t h_record(httpd_req_t *r)
+{
+    char q[96] = "";
+    httpd_req_get_url_query_str(r, q, sizeof(q));
+    int label = query_int(q, "label", -1, -1, MC - 1);
+    int secs = query_int(q, "secs", 30, 5, 300);
+    int delay = query_int(q, "delay", 0, 0, 120);
+    if (label < 0) {
+        s_rec_label = -1;
+        return send_json(r, "{\"ok\":true}");
+    }
+    int64_t now = esp_timer_get_time();
+    s_rec_start = now + (int64_t)delay * 1000000;
+    s_rec_end = s_rec_start + (int64_t)secs * 1000000;
+    s_rec_label = label;
+    return send_json(r, "{\"ok\":true}");
+}
+
+static esp_err_t h_dataset(httpd_req_t *r)
+{
+    httpd_resp_set_type(r, "text/csv");
+    httpd_resp_set_hdr(r, "Cache-Control", "no-store");
+    char line[384];
+    int p = snprintf(line, sizeof(line), "label");
+    for (int i = 0; i < NF; i++) p += snprintf(line + p, sizeof(line) - p, ",f%d", i);
+    snprintf(line + p, sizeof(line) - p, "\n");
+    if (httpd_resp_send_chunk(r, line, HTTPD_RESP_USE_STRLEN) != ESP_OK) return ESP_FAIL;
+
+    int n = s_ds_n;
+    for (int k = 0; k < n; k++) {
+        const sample_t *s = &s_ds[k];
+        p = snprintf(line, sizeof(line), "%d", s->label);
+        for (int i = 0; i < NF; i++) p += snprintf(line + p, sizeof(line) - p, ",%.5g", s->f[i]);
+        snprintf(line + p, sizeof(line) - p, "\n");
+        if (httpd_resp_send_chunk(r, line, HTTPD_RESP_USE_STRLEN) != ESP_OK) return ESP_FAIL;
+    }
+    return httpd_resp_send_chunk(r, NULL, 0);
+}
+
+static esp_err_t h_dataset_clear(httpd_req_t *r)
+{
+    s_rec_label = -1;
+    s_ds_n = 0;
+    return send_json(r, "{\"ok\":true}");
+}
+
+static esp_err_t h_model(httpd_req_t *r)
+{
+    if (r->content_len != sizeof(model_t)) {
+        httpd_resp_set_status(r, "400 Bad Request");
+        return send_json(r, "{\"ok\":false,\"error\":\"dimensione del modello errata\"}");
+    }
+    model_t *m = malloc(sizeof(model_t));
+    if (!m) {
+        httpd_resp_set_status(r, "500 Internal Server Error");
+        return send_json(r, "{\"ok\":false,\"error\":\"memoria\"}");
+    }
+    size_t got = 0;
+    while (got < sizeof(model_t)) {
+        int k = httpd_req_recv(r, (char *)m + got, sizeof(model_t) - got);
+        if (k == HTTPD_SOCK_ERR_TIMEOUT) continue;
+        if (k <= 0) { free(m); return ESP_FAIL; }
+        got += k;
+    }
+    if (!model_valid(m)) {
+        free(m);
+        httpd_resp_set_status(r, "400 Bad Request");
+        return send_json(r, "{\"ok\":false,\"error\":\"modello non valido\"}");
+    }
+    esp_err_t err = save_model(m);
+    s_model_ok = false;
+    memcpy(&s_model, m, sizeof(model_t));
+    s_cls = -1;
+    s_model_ok = true;
+    free(m);
+    return send_json(r, err == ESP_OK ? "{\"ok\":true}" : "{\"ok\":true,\"saved\":false}");
+}
+
+static esp_err_t h_model_clear(httpd_req_t *r)
+{
+    s_model_ok = false;
+    s_cls = -1;
+    save_model(NULL);
+    return send_json(r, "{\"ok\":true}");
 }
 
 static void start_http(void)
 {
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
+    cfg.max_uri_handlers = 12;
+    cfg.stack_size = 8192;
     httpd_handle_t srv = NULL;
     if (httpd_start(&srv, &cfg) != ESP_OK) return;
-    httpd_uri_t u1 = { .uri = "/", .method = HTTP_GET, .handler = h_index };
-    httpd_uri_t u2 = { .uri = "/api/state", .method = HTTP_GET, .handler = h_state };
-    httpd_uri_t u3 = { .uri = "/api/calibrate", .method = HTTP_POST, .handler = h_cal };
-    httpd_register_uri_handler(srv, &u1);
-    httpd_register_uri_handler(srv, &u2);
-    httpd_register_uri_handler(srv, &u3);
+    const httpd_uri_t uris[] = {
+        { .uri = "/", .method = HTTP_GET, .handler = h_index },
+        { .uri = "/api/state", .method = HTTP_GET, .handler = h_state },
+        { .uri = "/api/calibrate", .method = HTTP_POST, .handler = h_cal },
+        { .uri = "/api/record", .method = HTTP_POST, .handler = h_record },
+        { .uri = "/api/dataset", .method = HTTP_GET, .handler = h_dataset },
+        { .uri = "/api/dataset/clear", .method = HTTP_POST, .handler = h_dataset_clear },
+        { .uri = "/api/model", .method = HTTP_POST, .handler = h_model },
+        { .uri = "/api/model/clear", .method = HTTP_POST, .handler = h_model_clear },
+    };
+    for (size_t i = 0; i < sizeof(uris) / sizeof(uris[0]); i++) {
+        httpd_register_uri_handler(srv, &uris[i]);
+    }
 }
 
-/* ---------- LED, tasto, statistiche ---------- */
+/* ---------- LED, tasto, finestre ---------- */
 
 static void monitor_task(void *arg)
 {
     bool was_cal = false;
     int64_t last_rate = esp_timer_get_time();
+    int64_t last_win = last_rate;
     uint32_t last_cnt = 0;
     int boot_ticks = 0;
     while (1) {
@@ -457,9 +769,17 @@ static void monitor_task(void *arg)
         if (was_cal && !cal) save_threshold(thr);
         was_cal = cal;
 
+        if (now - last_win >= 1000000) {
+            last_win = now;
+            process_window(now);
+        }
+
+        bool on = motion;
+        if (s_model_ok && s_cls >= 0) on = s_cls != 0;
+
         if (!s_has_creds) gpio_set_level(LED_GPIO, (now / 1000000) & 1);      /* lento: da configurare */
         else if (cal) gpio_set_level(LED_GPIO, (now / 250000) & 1);           /* veloce: calibrazione */
-        else gpio_set_level(LED_GPIO, motion ? 0 : 1);                        /* acceso: movimento */
+        else gpio_set_level(LED_GPIO, on ? 0 : 1);                            /* acceso: presenza */
 
         if (now - last_rate >= 1000000) {
             uint32_t c = s_pkt_count;
@@ -487,7 +807,9 @@ void app_main(void)
         ESP_ERROR_CHECK(nvs_flash_init());
     }
     load_threshold();
+    load_model();
     s_wifi_ev = xEventGroupCreate();
+    s_ds = calloc(DS_MAX, sizeof(sample_t));
 
     /* USB seriale con driver: serve per ricevere i comandi Improv */
     usb_serial_jtag_driver_config_t ucfg = USB_SERIAL_JTAG_DRIVER_CONFIG_DEFAULT();
@@ -542,6 +864,6 @@ void app_main(void)
     }
 
     start_http();
-    xTaskCreate(monitor_task, "monitor", 4096, NULL, 5, NULL);
+    xTaskCreate(monitor_task, "monitor", 6144, NULL, 5, NULL);
     xTaskCreate(improv_task, "improv", 6144, NULL, 5, NULL);
 }

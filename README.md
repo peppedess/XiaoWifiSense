@@ -15,6 +15,14 @@ Ogni push su `main` ricompila, aggiorna la pagina (branch `gh-pages`) e la relea
 - Pagina della scheda: `http://wifisense.local` oppure l'IP che vedi nel router.
 - Collega l'antenna esterna alla presa U.FL.
 
+## Addestramento
+Dalla pagina della scheda, sezione Addestramento:
+1. Registra almeno 60 s per ciascuna classe: Vuoto (esci dalla stanza), Movimento (cammina), Fermo (seduto o in piedi immobile). Meglio più registrazioni in punti diversi.
+2. Premi Addestra il modello: la rete (21 feature, 16 neuroni, 3 classi) si allena nel browser e mostra la precisione su dati mai visti.
+3. Premi Invia alla scheda: il modello viene salvato nella flash e usato subito.
+
+I dati registrati restano in RAM fino al riavvio (massimo 15 minuti); Esporta CSV li salva sul telefono.
+
 ## Home Assistant (configuration.yaml)
 ```yaml
 rest:
@@ -28,6 +36,8 @@ rest:
         device_class: occupancy
         value_template: "{{ value_json.presence }}"
     sensor:
+      - name: "WiFi Sense stato"
+        value_template: "{{ value_json.label if value_json.model else ('Movimento' if value_json.motion else 'Vuoto') }}"
       - name: "WiFi Sense score"
         value_template: "{{ value_json.score }}"
 ```

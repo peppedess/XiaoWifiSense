@@ -5,47 +5,243 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>WiFi Sense</title>
 <style>
-body{font-family:system-ui,sans-serif;background:#111;color:#eee;margin:0;padding:16px}
+:root{color-scheme:dark}
+*{box-sizing:border-box}
+body{font-family:system-ui,sans-serif;background:#111;color:#eee;margin:0;padding:16px;max-width:640px;margin-inline:auto}
 h1{font-size:20px;margin:0 0 8px}
+h2{font-size:18px;margin:0 0 10px}
 .st{font-size:34px;font-weight:700;margin:8px 0}
 .on{color:#4ade80}.off{color:#888}
 .row{color:#aaa;font-size:14px;margin-bottom:12px}
-canvas{width:100%;height:220px;background:#1b1b1b;border-radius:10px}
-button{margin-top:14px;padding:12px 16px;font-size:16px;border:0;border-radius:10px;background:#2563eb;color:#fff;width:100%}
+canvas{width:100%;height:200px;background:#1b1b1b;border-radius:10px;display:block}
+button,select{font:inherit;font-size:16px;border:0;border-radius:10px;padding:12px 14px;min-height:44px}
+button{background:#2563eb;color:#fff}
+button.sec{background:#2a2f37}
+button.warn{background:#7f1d1d}
+button:disabled{opacity:.45}
+select{background:#2a2f37;color:#eee}
+.full{width:100%;margin-top:12px}
+.card{background:#181b21;border-radius:14px;padding:16px;margin-top:16px}
+.cls{display:grid;grid-template-columns:1fr auto auto;gap:10px;align-items:center;padding:8px 0;border-bottom:1px solid #262a31}
+.cls:last-child{border-bottom:0}
+.cnt{color:#aaa;font-variant-numeric:tabular-nums}
+.bars{margin-top:6px}
+.bar{display:grid;grid-template-columns:90px 1fr 44px;gap:8px;align-items:center;font-size:14px;margin:4px 0}
+.bar i{display:block;height:10px;border-radius:5px;background:#2563eb}
+.bar div{background:#262a31;border-radius:5px}
+.opts{display:flex;gap:10px;flex-wrap:wrap;margin:10px 0}
+.opts label{display:flex;flex-direction:column;font-size:13px;color:#aaa;gap:4px}
+.btns{display:flex;gap:10px;flex-wrap:wrap;margin-top:12px}
+.btns button{flex:1 1 140px}
+#rec{font-size:18px;font-weight:600;color:#fbbf24;min-height:24px;margin-top:8px}
+#msg{font-size:14px;color:#ccc;margin-top:10px;white-space:pre-line}
+.hint{font-size:13px;color:#8b929b;margin-top:8px}
 </style>
 </head>
 <body>
 <h1>XIAO WiFi Sense</h1>
 <div id="st" class="st off">...</div>
 <div id="info" class="row"></div>
-<canvas id="c" width="600" height="220"></canvas>
-<button onclick="cal()">Ricalibra (esci dalla stanza per 20 s)</button>
+<div id="probs" class="bars"></div>
+<canvas id="c" width="600" height="200"></canvas>
+<button class="full" id="calBtn">Ricalibra la soglia (esci dalla stanza per 20 s)</button>
+
+<div class="card">
+  <h2>Addestramento</h2>
+  <div class="opts">
+    <label>Durata<select id="secs"><option value="30">30 s</option><option value="60" selected>60 s</option><option value="120">120 s</option></select></label>
+    <label>Attesa prima di iniziare<select id="delay"><option value="0">subito</option><option value="10" selected>10 s</option><option value="20">20 s</option><option value="30">30 s</option></select></label>
+  </div>
+  <div id="classes"></div>
+  <div id="rec"></div>
+  <div class="btns">
+    <button id="trainBtn">Addestra il modello</button>
+    <button id="sendBtn" disabled>Invia alla scheda</button>
+  </div>
+  <div class="btns">
+    <button class="sec" id="csvBtn">Esporta CSV</button>
+    <button class="sec" id="stopBtn">Ferma registrazione</button>
+    <button class="warn" id="clearBtn">Cancella dati</button>
+    <button class="warn" id="dropBtn">Rimuovi modello</button>
+  </div>
+  <div id="msg"></div>
+  <div class="hint">I dati registrati restano sulla scheda fino al riavvio: esporta il CSV se vuoi conservarli.</div>
+</div>
+
 <script>
-const H=[],N=150,c=document.getElementById('c'),x=c.getContext('2d');
-async function tick(){
-  try{
-    const s=await (await fetch('/api/state')).json();
-    H.push(s); if(H.length>N) H.shift();
-    const st=document.getElementById('st');
-    st.textContent=s.calibrating?'Calibrazione…':s.motion?'Movimento':s.presence?'Presenza':'Stanza vuota';
-    st.className='st '+((s.motion||s.presence)?'on':'off');
-    document.getElementById('info').textContent=
-      `score ${s.score.toFixed(2)} · soglia ${s.threshold.toFixed(2)} · ${s.rate.toFixed(0)} pkt/s · RSSI ${s.rssi} dBm`;
+{
+const NAMES = ['Vuoto', 'Movimento', 'Fermo'];
+const HINTS = ['esci dalla stanza', 'cammina per la stanza', 'stai seduto o in piedi fermo'];
+const F = 21, H = 16, C = 3, MAGIC = 0x4D4C5357;
+const $ = id => document.getElementById(id);
+const hist = [], N = 150;
+const cv = $('c'), cx = cv.getContext('2d');
+let state = null, trained = null;
+
+$('classes').innerHTML = NAMES.map((n, i) =>
+  `<div class="cls"><div><b>${n}</b><div class="hint">${HINTS[i]}</div></div>` +
+  `<span class="cnt" id="cnt${i}">0</span><button data-l="${i}">Registra</button></div>`).join('');
+
+const post = (u) => fetch(u, { method: 'POST' }).then(r => r.json());
+const msg = t => { $('msg').textContent = t; };
+
+$('classes').addEventListener('click', async e => {
+  const l = e.target.dataset?.l;
+  if (l === undefined) return;
+  await post(`/api/record?label=${l}&secs=${$('secs').value}&delay=${$('delay').value}`);
+  msg(`Registrazione "${NAMES[l]}": ${HINTS[l]}.`);
+});
+$('stopBtn').onclick = () => post('/api/record?label=-1');
+$('calBtn').onclick = () => post('/api/calibrate');
+$('clearBtn').onclick = async () => {
+  if (!window.confirm('Cancellare tutti i dati registrati sulla scheda?')) return;
+  await post('/api/dataset/clear'); msg('Dati cancellati.');
+};
+$('dropBtn').onclick = async () => { await post('/api/model/clear'); msg('Modello rimosso: la scheda torna a usare la soglia.'); };
+
+$('csvBtn').onclick = async () => {
+  const t = await (await fetch('/api/dataset')).text();
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([t], { type: 'text/csv' }));
+  a.download = 'wifisense-dati.csv';
+  document.body.appendChild(a); a.click(); a.remove();
+};
+
+async function tick() {
+  try {
+    const s = state = await (await fetch('/api/state')).json();
+    hist.push(s); if (hist.length > N) hist.shift();
+    const st = $('st');
+    let txt, on;
+    if (s.calibrating) { txt = 'Calibrazione…'; on = false; }
+    else if (s.model && s.cls >= 0) { txt = s.label; on = s.cls !== 0; }
+    else { txt = s.motion ? 'Movimento' : s.presence ? 'Presenza' : 'Stanza vuota'; on = s.motion || s.presence; }
+    st.textContent = txt;
+    st.className = 'st ' + (on ? 'on' : 'off');
+    $('info').textContent = `${s.model ? 'modello attivo' : 'solo soglia'} · score ${s.score.toFixed(2)} · soglia ${s.threshold.toFixed(2)} · ${s.rate.toFixed(0)} pkt/s · RSSI ${s.rssi} dBm`;
+    $('probs').innerHTML = s.model ? NAMES.map((n, i) =>
+      `<div class="bar"><span>${n}</span><div><i style="width:${(s.p[i] * 100).toFixed(0)}%"></i></div><span>${(s.p[i] * 100).toFixed(0)}%</span></div>`).join('') : '';
+    s.counts.forEach((c, i) => { $('cnt' + i).textContent = c + ' s'; });
+    $('rec').textContent = s.rec >= 0
+      ? (s.wait > 0 ? `"${NAMES[s.rec]}" parte tra ${s.wait} s…` : `Registro "${NAMES[s.rec]}": ancora ${s.left} s`)
+      : '';
     draw();
-  }catch(e){}
+  } catch (e) { }
 }
-function draw(){
-  const w=c.width,h=c.height; x.clearRect(0,0,w,h);
-  let m=1; for(const s of H) m=Math.max(m,s.score*1.2,s.threshold*1.5);
-  const t=H.length?H[H.length-1].threshold:0;
-  x.strokeStyle='#f87171'; x.lineWidth=1; x.beginPath();
-  x.moveTo(0,h-t/m*h); x.lineTo(w,h-t/m*h); x.stroke();
-  x.strokeStyle='#60a5fa'; x.lineWidth=2; x.beginPath();
-  H.forEach((s,i)=>{const px=i*w/(N-1),py=h-s.score/m*h; i?x.lineTo(px,py):x.moveTo(px,py);});
-  x.stroke();
+
+function draw() {
+  const w = cv.width, h = cv.height; cx.clearRect(0, 0, w, h);
+  let m = 1; for (const s of hist) m = Math.max(m, s.score * 1.2, s.threshold * 1.5);
+  const t = hist.length ? hist[hist.length - 1].threshold : 0;
+  cx.strokeStyle = '#f87171'; cx.lineWidth = 1; cx.beginPath();
+  cx.moveTo(0, h - t / m * h); cx.lineTo(w, h - t / m * h); cx.stroke();
+  cx.strokeStyle = '#60a5fa'; cx.lineWidth = 2; cx.beginPath();
+  hist.forEach((s, i) => { const px = i * w / (N - 1), py = h - s.score / m * h; i ? cx.lineTo(px, py) : cx.moveTo(px, py); });
+  cx.stroke();
 }
-async function cal(){ await fetch('/api/calibrate',{method:'POST'}); }
-setInterval(tick,400); tick();
+
+/* ---------- addestramento: rete 21 -> 16 -> 3 ---------- */
+
+function randn() { let u = 0, v = 0; while (!u) u = Math.random(); while (!v) v = Math.random(); return Math.sqrt(-2 * Math.log(u)) * Math.cos(2 * Math.PI * v); }
+
+function trainModel(rows) {
+  const tr = [], va = [];
+  for (let c = 0; c < C; c++) {
+    const r = rows.filter(x => x[0] === c);
+    if (r.length < 15) throw new Error(`Servono almeno 15 s di "${NAMES[c]}" (ora ${r.length}).`);
+    const k = Math.floor(r.length * 0.8);
+    tr.push(...r.slice(0, k)); va.push(...r.slice(k));
+  }
+  const mu = new Array(F).fill(0), sd = new Array(F).fill(0);
+  for (const r of tr) for (let i = 0; i < F; i++) mu[i] += r[i + 1] / tr.length;
+  for (const r of tr) for (let i = 0; i < F; i++) sd[i] += (r[i + 1] - mu[i]) ** 2 / tr.length;
+  for (let i = 0; i < F; i++) sd[i] = Math.max(Math.sqrt(sd[i]), 1e-4);
+  const norm = r => r.slice(1).map((v, i) => (v - mu[i]) / sd[i]);
+  const X = tr.map(norm), Y = tr.map(r => r[0]);
+  const cnt = new Array(C).fill(0); Y.forEach(y => cnt[y]++);
+  const cw = cnt.map(n => Y.length / (C * n));
+  const wsum = Y.reduce((a, y) => a + cw[y], 0);
+
+  const P = {
+    w1: Float64Array.from({ length: H * F }, () => randn() * Math.sqrt(2 / F)),
+    b1: new Float64Array(H),
+    w2: Float64Array.from({ length: C * H }, () => randn() * Math.sqrt(2 / H)),
+    b2: new Float64Array(C),
+  };
+  const M = {}, V = {};
+  for (const k in P) { M[k] = new Float64Array(P[k].length); V[k] = new Float64Array(P[k].length); }
+  const lr = 0.01, b1m = 0.9, b2m = 0.999, eps = 1e-8, l2 = 1e-3;
+  const hp = new Float64Array(H), hh = new Float64Array(H), z = new Float64Array(C), dz = new Float64Array(C), dh = new Float64Array(H);
+
+  const forward = x => {
+    for (let j = 0; j < H; j++) { let s = P.b1[j]; for (let i = 0; i < F; i++) s += P.w1[j * F + i] * x[i]; hp[j] = s; hh[j] = s > 0 ? s : 0; }
+    let zm = -Infinity;
+    for (let c = 0; c < C; c++) { let s = P.b2[c]; for (let j = 0; j < H; j++) s += P.w2[c * H + j] * hh[j]; z[c] = s; if (s > zm) zm = s; }
+    let t = 0; for (let c = 0; c < C; c++) { z[c] = Math.exp(z[c] - zm); t += z[c]; }
+    for (let c = 0; c < C; c++) z[c] /= t;
+    return z;
+  };
+
+  const EPOCHS = 400;
+  for (let ep = 1; ep <= EPOCHS; ep++) {
+    const G = {}; for (const k in P) G[k] = new Float64Array(P[k].length);
+    for (let n = 0; n < X.length; n++) {
+      const x = X[n], y = Y[n], p = forward(x), w = cw[y] / wsum;
+      for (let c = 0; c < C; c++) dz[c] = (p[c] - (c === y ? 1 : 0)) * w;
+      for (let c = 0; c < C; c++) { G.b2[c] += dz[c]; for (let j = 0; j < H; j++) G.w2[c * H + j] += dz[c] * hh[j]; }
+      for (let j = 0; j < H; j++) { let s = 0; for (let c = 0; c < C; c++) s += P.w2[c * H + j] * dz[c]; dh[j] = hp[j] > 0 ? s : 0; }
+      for (let j = 0; j < H; j++) { G.b1[j] += dh[j]; for (let i = 0; i < F; i++) G.w1[j * F + i] += dh[j] * x[i]; }
+    }
+    for (const k in P) {
+      const p = P[k], g = G[k], m = M[k], v = V[k], reg = k[0] === 'w' ? l2 : 0;
+      for (let i = 0; i < p.length; i++) {
+        const gi = g[i] + reg * p[i];
+        m[i] = b1m * m[i] + (1 - b1m) * gi; v[i] = b2m * v[i] + (1 - b2m) * gi * gi;
+        const mh = m[i] / (1 - b1m ** ep), vh = v[i] / (1 - b2m ** ep);
+        p[i] -= lr * mh / (Math.sqrt(vh) + eps);
+      }
+    }
+  }
+
+  const acc = rs => {
+    const ok = new Array(C).fill(0), tot = new Array(C).fill(0);
+    for (const r of rs) { const p = forward(norm(r)); let b = 0; for (let c = 1; c < C; c++) if (p[c] > p[b]) b = c; tot[r[0]]++; if (b === r[0]) ok[r[0]]++; }
+    return NAMES.map((n, c) => `${n}: ${tot[c] ? Math.round(ok[c] / tot[c] * 100) : 0}%`).join(' · ');
+  };
+  return { mu, sd, P, report: `Addestrato su ${tr.length} s, verificato su ${va.length} s mai visti.\nPrecisione sui dati di verifica: ${acc(va)}` };
+}
+
+function packModel(m) {
+  const floats = [...m.mu, ...m.sd, ...m.P.w1, ...m.P.b1, ...m.P.w2, ...m.P.b2];
+  const buf = new ArrayBuffer(16 + floats.length * 4);
+  new Uint32Array(buf, 0, 4).set([MAGIC, F, H, C]);
+  new Float32Array(buf, 16).set(floats);
+  return buf;
+}
+
+$('trainBtn').onclick = async () => {
+  try {
+    $('trainBtn').disabled = true; msg('Scarico i dati dalla scheda…');
+    const t = await (await fetch('/api/dataset')).text();
+    const rows = t.trim().split('\n').slice(1).filter(Boolean).map(l => l.split(',').map(Number));
+    msg(`Addestro su ${rows.length} campioni…`);
+    await new Promise(r => setTimeout(r, 50));
+    trained = trainModel(rows);
+    msg(trained.report + '\n\nSe ti va bene, premi "Invia alla scheda".');
+    $('sendBtn').disabled = false;
+  } catch (e) { msg(e.message); }
+  finally { $('trainBtn').disabled = false; }
+};
+
+$('sendBtn').onclick = async () => {
+  if (!trained) return;
+  const r = await fetch('/api/model', { method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: packModel(trained) });
+  const j = await r.json().catch(() => ({ ok: false }));
+  msg(j.ok ? 'Modello caricato sulla scheda: da ora riconosce Vuoto, Movimento e Fermo.' : 'Errore: ' + (j.error || r.status));
+};
+
+setInterval(tick, 500); tick();
+}
 </script>
 </body>
 </html>
